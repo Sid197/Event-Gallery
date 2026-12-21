@@ -1,5 +1,4 @@
-// Public values only. NEVER put the Google client secret or refresh token here.
 window.EVENT_GALLERY_CONFIG = {
-  workerUrl: '',
-  googleClientId: ''
+  workerUrl: 'https://event-gallery.siddharthmhetar95.workers.dev',
+  googleClientId: '1081008411310-napg94cabt3s45p4be1i5tj3rappbhe6.apps.googleusercontent.com'
 };
