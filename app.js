@@ -15,12 +15,45 @@ const button=(label,action,cls='',id='')=>'<button type="button" class="btn '+cl
 const date=s=>s?new Date(s+'T12:00:00').toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}):'Date not set';
 const size=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':Math.max(1,Math.round(n/1024))+' KB';
 let session=null,googleLoader=null,data=null,page='events',filter='',kindFilter='',busy=false,toastTimer,epoch=0,guestData=null,progress=[],previewUrl=null;
+const themeKey='event-gallery-appearance-v2';
+const modes=['light','dark','system'];
+const palettes={forest:'Forest',ocean:'Ocean',plum:'Plum',sunset:'Sunset',slate:'Slate'};
+let appearance={mode:'system',palette:'forest'},driveTest=null;
+try{
+  const saved=JSON.parse(localStorage.getItem(themeKey)||'null');
+  if(saved&&modes.includes(saved.mode)&&Object.hasOwn(palettes,saved.palette))appearance=saved;
+}catch{}
+const media=matchMedia('(prefers-color-scheme: dark)');
+function applyAppearance(){
+  document.documentElement.dataset.mode=appearance.mode==='system'?(media.matches?'dark':'light'):appearance.mode;
+  document.documentElement.dataset.palette=appearance.palette;
+  try{localStorage.setItem(themeKey,JSON.stringify(appearance));}catch{}
+}
+media.addEventListener?.('change',applyAppearance);
+applyAppearance();
+function appearanceFields(){
+  return '<div class="appearance-grid"><label>Display mode<select data-appearance="mode">'+modes.map(m=>'<option value="'+m+'"'+(appearance.mode===m?' selected':'')+'>'+m[0].toUpperCase()+m.slice(1)+'</option>').join('')+'</select></label><label>Color theme<select data-appearance="palette">'+Object.entries(palettes).map(([id,label])=>'<option value="'+id+'"'+(appearance.palette===id?' selected':'')+'>'+label+'</option>').join('')+'</select></label></div><p class="small muted">Appearance is saved on this device.</p>';
+}
+document.addEventListener('change',e=>{
+  const prop=e.target.dataset.appearance;
+  if(prop==='mode'&&modes.includes(e.target.value)||prop==='palette'&&Object.hasOwn(palettes,e.target.value)){
+    appearance={...appearance,[prop]:e.target.value};applyAppearance();
+  }
+});
+function driveState(){
+  const d=data?.drive;
+  if(!d)return '<p class="muted">Drive connection status is not available.</p>';
+  const label=d.mode==='encrypted'?'Secure connection configured':d.mode==='legacy'?'Existing connection configured':'Not connected';
+  const notice=d.mode==='legacy'?'<div class="notice small">The original connection is retained for existing events. Reconnect to store a new encrypted token.</div>':d.mode==='disconnected'?'<div class="notice small">Connect your Google Drive before creating events or uploading photos.</div>':'';
+  const tested=driveTest?'<div class="connection-result '+(driveTest.ok?'':'error')+'" role="status">'+h(driveTest.message)+'</div>':'';
+  return '<div class="row drive-row"><div><strong>'+h(label)+'</strong><p class="muted small">'+h(d.email||data.user.email)+'</p></div><span class="badge '+(d.mode==='disconnected'?'closed':'active')+'">'+(d.mode==='disconnected'?'Disconnected':'Configured')+'</span></div>'+notice+(d.connected_at?'<p class="small muted">Last connected '+h(new Date(d.connected_at).toLocaleString('en-IN'))+'</p>':'')+'<div class="settings-actions">'+(d.reconnect_ready?button(d.mode==='disconnected'?'Connect Google Drive':'Reconnect Google Drive','drive-connect','primary'):'<p class="small muted">Complete the Worker OAuth settings before reconnecting.</p>')+(d.mode!=='disconnected'?button('Test connection','drive-test'):'')+'</div>'+tested;
+}
 function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('visible');clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove('visible'),4200);}
 function showDialog(title,inner){dbody.innerHTML='<div class="dialog-head"><h2 id="dialog-title">'+h(title)+'</h2>'+button('Close','close','sm')+'</div>'+inner;if(!dialog.open)dialog.showModal();}
 function close(){if(dialog.open)dialog.close();}
 dialog.addEventListener('close',()=>{if(previewUrl){URL.revokeObjectURL(previewUrl);previewUrl=null;}dbody.textContent='';});
 function errorBox(msg){return '<div class="notice error" role="alert">'+h(msg)+'</div>';}
-function forgetSession(){session=null;data=null;epoch++;try{sessionStorage.removeItem(sessionKey);}catch{}close();}
+function forgetSession(){session=null;data=null;driveTest=null;page='events';epoch++;try{sessionStorage.removeItem(sessionKey);}catch{}close();}
 function rememberSession(credential){session=credential;try{sessionStorage.setItem(sessionKey,credential);}catch{}}
 async function request(op,body={},opts={}){
   const auth={};
@@ -52,16 +85,16 @@ async function googleButton(){
 }
 function authScreen(message='',setup=false){
   setup=setup||!configured||!googleConfigured;
-  app.innerHTML='<main class="auth-screen"><div class="auth">'+brand()+'<div class="auth-card"><h1>'+ (setup?'Finish setting up Event Gallery':'Organizer sign in')+'</h1><p>'+(setup?'Connect Cloudflare Workers, D1 and Google sign-in to enable event creation and photo sharing.':'Create event folders, share QR codes and manage access.')+'</p>'+(message?errorBox(message):'')+(setup?'<p class="small">Set your Worker URL and public Google OAuth client ID in <strong>config.js</strong>, then follow the setup guide.</p>':'<div id="google-signin">Loading Google sign-in…</div><p class="small">Use an approved Gmail or Google Workspace account. Guests do not need an account.</p>')+'</div></div></main>';
+  app.innerHTML='<main class="auth-screen"><div class="auth">'+brand()+'<div class="auth-card"><h1>'+ (setup?'Finish setting up Event Gallery':'Super Admin sign in')+'</h1><p>'+(setup?'Connect Cloudflare Workers, D1 and Google sign-in to enable event creation and photo sharing.':'Create event folders, share QR codes and manage access.')+'</p>'+(message?errorBox(message):'')+(setup?'<p class="small">Set your Worker URL and public Google OAuth client ID in <strong>config.js</strong>, then follow the setup guide.</p>':'<div id="google-signin">Loading Google sign-in…</div><p class="small">Only the Super Admin can manage events. Guests do not need an account.</p>')+'<div class="auth-actions">'+button('Appearance','appearance','sm')+'</div></div></div></main>';
   if(!setup)googleButton();
 }
 function layout(main){
   const user=data.user;
-  app.innerHTML='<div class="shell"><aside>'+brand()+'<nav><button class="'+(page==='events'?'active':'')+'" data-action="events">▦ &nbsp; Events</button>'+(user.role==='owner'?'<button class="'+(page==='organizers'?'active':'')+'" data-action="organizers">♙ &nbsp; Organizers</button>':'')+'</nav><div class="bottom"><div><strong>'+h(user.role==='owner'?'App owner':'Organizer')+'</strong><p class="small">'+h(user.email)+'</p></div><button data-action="signout">↪ &nbsp; Sign out</button></div></aside><main class="main">'+main+'</main></div>';
+  app.innerHTML='<div class="shell"><aside>'+brand()+'<nav><button class="'+(page==='events'?'active':'')+'" data-action="events">▦ &nbsp; Events</button><button class="'+(page==='settings'?'active':'')+'" data-action="settings">⚙ &nbsp; Settings</button></nav><div class="bottom"><div><strong>Super Admin</strong><p class="small">'+h(user.email)+'</p></div><button data-action="signout">↪ &nbsp; Sign out</button></div></aside><main class="main">'+main+'</main></div>';
 }
 function eventCard(e){
   const label=e.active?'Active':'Closed';
-  return '<article class="event"><div class="event-stripe" style="--tile:'+colors[e.kind]+'"><div class="kind"><div class="event-symbol" aria-hidden="true">'+kindIcons[e.kind]+'</div>'+h(e.kind)+'</div><span class="badge '+(e.active?'active':'closed')+'">'+label+'</span></div><div class="event-body"><h2>'+h(e.title)+'</h2><p class="small muted">'+h(date(e.event_date))+'</p>'+(data.user.role==='owner'?'<p class="small muted">Organizer: '+h(e.owner_email)+'</p>':'')+'<div class="event-actions">'+button('QR code','qr','primary sm',e.id)+button('Gallery','gallery','sm',e.id)+button(e.active?'Close event':'Reopen','toggle','sm',e.id)+'<a class="btn sm" href="https://drive.google.com/drive/folders/'+encodeURIComponent(e.drive_folder_id)+'" target="_blank" rel="noopener noreferrer">Drive folder ↗</a></div></div></article>';
+  return '<article class="event"><div class="event-stripe" style="--tile:'+colors[e.kind]+'"><div class="kind"><div class="event-symbol" aria-hidden="true">'+kindIcons[e.kind]+'</div>'+h(e.kind)+'</div><span class="badge '+(e.active?'active':'closed')+'">'+label+'</span></div><div class="event-body"><h2>'+h(e.title)+'</h2><p class="small muted">'+h(date(e.event_date))+'</p>'+'<div class="event-actions">'+button('QR code','qr','primary sm',e.id)+button('Gallery','gallery','sm',e.id)+button(e.active?'Close event':'Reopen','toggle','sm',e.id)+'<a class="btn sm" href="https://drive.google.com/drive/folders/'+encodeURIComponent(e.drive_folder_id)+'" target="_blank" rel="noopener noreferrer">Drive folder ↗</a></div></div></article>';
 }
 function eventResults(){
   const el=$('#event-results');if(!el)return;
@@ -70,17 +103,17 @@ function eventResults(){
 }
 function dashboard(){
   if(!data)return;
-  if(page==='organizers'){
-    layout('<header class="top"><div><h1>Organizers</h1><p class="muted">Manage who can create and control events.</p></div>'+button('+ Add organizer','add-organizer','primary')+'</header><div class="notice">Approved organizers sign in with their Gmail or Google Workspace account. Disabling an organizer does not close their existing event links.</div><div class="table-card">'+data.organizers.map(u=>'<div class="user-row"><div class="meta"><strong>'+h(u.email)+'</strong><p class="small muted">'+h(u.role==='owner'?'App owner':'Organizer')+'</p></div><span class="badge '+(u.enabled?'active':'closed')+'">'+(u.enabled?'Enabled':'Disabled')+'</span>'+(u.role==='owner'?'':button(u.enabled?'Disable':'Enable','organizer-toggle','sm',u.email))+'</div>').join('')+'</div>');return;
+  if(page==='settings'){
+    layout('<header class="top"><div><h1>Settings</h1><p class="muted">Manage your personal workspace.</p></div>'+button('Refresh','refresh','sm')+'</header><div class="settings-grid"><section class="settings-card"><h2>Account</h2><div><strong>'+h(data.user.email)+'</strong><p class="small muted">Super Admin · Only this account can create and manage events.</p></div><div class="row"><span>Public registration</span><span class="badge closed">Disabled</span></div></section><section class="settings-card"><h2>Google Drive</h2>'+driveState()+'</section><section class="settings-card"><h2>Appearance</h2>'+appearanceFields()+'</section></div>');return;
   }
   const n=data.events.length,active=data.events.filter(e=>e.active).length;
   layout('<header class="top"><div><h1>Your events</h1><p class="muted">Create and share photo folders with a unique QR code.</p></div>'+button('+ New event','create','primary')+'</header><div class="stats"><div class="stat"><span class="small muted">Total events</span><strong>'+n+'</strong></div><div class="stat"><span class="small muted">Active events</span><strong>'+active+'</strong></div><div class="stat"><span class="small muted">Closed events</span><strong>'+(n-active)+'</strong></div></div><div class="section-head"><h2>Event folders</h2>'+button('Refresh','refresh','sm')+'</div><div class="filters"><label class="visually-hidden" for="event-search">Search events</label><input id="event-search" placeholder="Search by event name" value="'+h(filter)+'"><label class="visually-hidden" for="kind-filter">Event type</label><select id="kind-filter" style="width:auto"><option value="">All types</option>'+kinds.map(k=>'<option'+(kindFilter===k?' selected':'')+'>'+h(k)+'</option>').join('')+'</select></div><div id="event-results"></div>');
   eventResults();
 }
 async function loadDashboard(showLoading=true){
-  const me=++epoch;if(showLoading)app.innerHTML='<div class="loader">Loading organizer workspace…</div>';
-  try{const result=await request('dashboard',{}, {admin:true});if(me!==epoch||!session)return;data=result;if(page==='organizers'&&data.user.role!=='owner')page='events';dashboard();}
-  catch(e){if(me!==epoch)return;if(e.status===403){forgetSession();authScreen(e.message);return;}data=null;app.innerHTML='<main class="auth-screen"><div class="auth">'+brand()+'<div class="auth-card"><h1>Organizer access</h1>'+errorBox(e.message)+button('Retry','refresh','primary')+button('Sign out','signout')+'</div></div></main>';}
+  const me=++epoch;if(showLoading)app.innerHTML='<div class="loader">Loading your workspace…</div>';
+  try{const result=await request('dashboard',{}, {admin:true});if(me!==epoch||!session)return;data=result;dashboard();}
+  catch(e){if(me!==epoch)return;if(e.status===403){forgetSession();authScreen(e.message);return;}data=null;app.innerHTML='<main class="auth-screen"><div class="auth">'+brand()+'<div class="auth-card"><h1>Super Admin access</h1>'+errorBox(e.message)+button('Retry','refresh','primary')+button('Sign out','signout')+'</div></div></main>';}
 }
 function createModal(){
   showDialog('Create new event','<p class="muted">A private Google Drive folder and a unique guest QR will be created automatically.</p><form id="create-form" class="form-grid"><label>Event name<input name="title" maxlength="100" placeholder="e.g. Goa trip 2027" required></label><label>Event type<select name="kind">'+kinds.map(k=>'<option>'+h(k)+'</option>').join('')+'</select></label><label>Event date (optional)<input name="date" type="date"></label><div class="notice small">Anyone holding the QR or link can upload and download photos until you close the event.</div><div id="form-error"></div><div class="dialog-actions">'+button('Cancel','close')+'<button type="submit" class="btn primary">Create folder & QR</button></div></form>');
@@ -99,7 +132,7 @@ function qrModal(e){
 }
 function getEvent(id){return data?.events.find(e=>e.id===id);}
 function saveFile(blob,name){const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),10000);}
-function guestShell(content){app.innerHTML='<div class="guest"><header class="guest-header">'+brand()+'</header><main class="main">'+content+'</main></div>';}
+function guestShell(content){app.innerHTML='<div class="guest"><header class="guest-header"><div class="guest-header-inner">'+brand()+button('Appearance','appearance','guest-appearance sm')+'</div></header><main class="main">'+content+'</main></div>';}
 function renderGuest(error=''){
   if(!guestData){guestShell('<div class="empty"><div class="event-symbol">📷</div><h2>Event unavailable</h2><p class="muted">'+h(error||'Ask the organizer for an active event link.')+'</p>'+button('Try again','guest-refresh','primary')+'</div>');return;}
   const e=guestData.event,photos=guestData.photos;
@@ -133,11 +166,10 @@ async function getPhoto(id,preview=false){
 app.addEventListener('input',e=>{if(e.target.id==='event-search'){filter=e.target.value;eventResults();}});
 app.addEventListener('change',e=>{if(e.target.id==='kind-filter'){kindFilter=e.target.value;eventResults();}if(e.target.id==='photo-input')upload(e.target.files);});
 document.addEventListener('submit',async e=>{
-  if(!['create-form','organizer-form'].includes(e.target.id))return;
+  if(e.target.id!=='create-form')return;
   e.preventDefault();const form=e.target,fields=new FormData(form),submit=form.querySelector('[type=submit]');submit.disabled=true;const old=submit.textContent;submit.textContent='Please wait…';
   try{
     if(form.id==='create-form'){const r=await request('create',{title:fields.get('title'),kind:fields.get('kind'),event_date:fields.get('date')||null},{admin:true});close();await loadDashboard(false);qrModal(r.event);toast('Event folder created.');return;}
-    await request('organizer-add',{email:fields.get('email')},{admin:true});close();await loadDashboard(false);toast('Organizer approved.');
   }catch(err){const t=$('#form-error');if(t)t.innerHTML=errorBox(err.message);else toast(err.message);}
   finally{if(submit.isConnected){submit.disabled=false;submit.textContent=old;}}
 });
@@ -145,7 +177,8 @@ document.addEventListener('click',async e=>{
   const b=e.target.closest('[data-action]');if(!b)return;const a=b.dataset.action,id=b.dataset.id,ev=getEvent(id);if(b.disabled)return;
   try{
     if(a==='close'){close();return;}
-    if(a==='events'||a==='organizers'){page=a;dashboard();return;}
+    if(a==='events'||a==='settings'){page=a;dashboard();return;}
+    if(a==='appearance'){showDialog('Appearance',appearanceFields());return;}
     if(a==='refresh'){await loadDashboard();return;}
     if(a==='signout'){try{window.google?.accounts?.id?.disableAutoSelect();}catch{}forgetSession();authScreen();return;}
     if(a==='create'){createModal();return;}
@@ -155,8 +188,24 @@ document.addEventListener('click',async e=>{
     if(a==='download-qr'){$('#qr-canvas').toBlob(blob=>{if(blob)saveFile(blob,'event-gallery-qr.png');});return;}
     if(a==='toggle'&&ev){if(!confirm(ev.active?'Close this event? Its QR link will stop working.':'Reopen this event using the existing QR?'))return;b.disabled=true;await request('toggle',{id,active:!ev.active},{admin:true});await loadDashboard(false);toast(ev.active?'Event closed.':'Event reopened.');return;}
     if(a==='rotate'&&ev){if(!confirm('Replace the QR? All previous links will stop working.'))return;b.disabled=true;const r=await request('rotate',{id},{admin:true});await loadDashboard(false);qrModal(r.event);toast('New QR created.');return;}
-    if(a==='add-organizer'){showDialog('Approve organizer','<p class="muted">Approve a Gmail or Google Workspace email. The organizer can then sign in using that Google account and manage their own events.</p><form class="form-grid" id="organizer-form"><label>Email<input type="email" name="email" required></label><div id="form-error"></div><button type="submit" class="btn primary">Approve organizer</button></form>');return;}
-    if(a==='organizer-toggle'){const u=data.organizers.find(x=>x.email===id);if(!u)return;if(!confirm((u.enabled?'Disable ':'Enable ')+u.email+'?'))return;b.disabled=true;await request('organizer-toggle',{email:id,enabled:!u.enabled},{admin:true});await loadDashboard(false);return;}
+    if(a==='drive-connect'){
+      b.disabled=true;
+      const result=await request('drive-start',{}, {admin:true});
+      const url=new URL(result.authorization_url);
+      if(url.origin!=='https://accounts.google.com'||url.pathname!=='/o/oauth2/v2/auth')throw Error('Invalid authorization address.');
+      location.assign(url.href);
+      return;
+    }
+    if(a==='drive-test'){
+      b.disabled=true;driveTest=null;
+      try{
+        const result=await request('drive-test',{}, {admin:true});
+        const quota=result.used_bytes?(' · '+(Number(result.used_bytes)/1073741824).toFixed(2)+' GB used'+(result.limit_bytes?' of '+(Number(result.limit_bytes)/1073741824).toFixed(2)+' GB':'')):'';
+        driveTest={ok:true,message:'Connection verified: '+result.email+quota};
+      }catch(err){driveTest={ok:false,message:err.message};}
+      if(data&&page==='settings')dashboard();
+      return;
+    }
     if(a==='guest-refresh'){if(!busy)await loadGuest();return;}
     if(a==='choose'){$('#photo-input').click();return;}
     if(a==='download'||a==='preview'){b.disabled=true;await getPhoto(id,a==='preview');return;}
@@ -166,8 +215,14 @@ async function init(){
   if(!configured){if(key!==null)guestShell('<div class="empty"><h2>Gallery not configured</h2><p>Contact your event organizer.</p></div>');else authScreen('',true);return;}
   if(key!==null){guestShell('<p class="loader">Opening event gallery…</p>');await loadGuest();return;}
   if(!googleConfigured){authScreen('',true);return;}
+  const callback=new URL(location.href),driveResult=callback.searchParams.get('drive');
+  if(driveResult){callback.searchParams.delete('drive');history.replaceState(null,'',callback.href);page='settings';}
   try{session=sessionStorage.getItem(sessionKey);}catch{}
   if(session)await loadDashboard();else authScreen();
+  if(driveResult){
+    const messages={connected:'Drive connected securely. Test the connection before removing the old token.',cancelled:'Drive authorization cancelled. Existing connection unchanged.',invalid:'Authorization expired or already used. Reconnect from Settings.',account:'Use the same Google account as the Super Admin.',exchange:'Google did not return a refresh token. Retry authorization.',permission:'Grant the requested Drive file permission.',failed:'Connection failed. Reconnect from Settings.'};
+    toast(messages[driveResult]||'Drive authorization finished. Check Settings.');
+  }
 }
 window.addEventListener('hashchange',()=>location.reload());
 init().catch(e=>authScreen(e.message,true));

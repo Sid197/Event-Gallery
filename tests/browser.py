@@ -1,7 +1,7 @@
 """Local browser smoke test with mocked Cloudflare/Drive function.
 Requires Python Playwright and Chromium. No live credentials required.
 """
-import json, threading, tempfile, pathlib, datetime, base64
+import json, threading, tempfile, pathlib, datetime, base64, os, shutil
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from playwright.sync_api import sync_playwright
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -23,7 +23,8 @@ def intercept(route):
         photos.append(p); stored[p['id']]=raw
         route.fulfill(status=201,json=p); return
     p=req.post_data_json or {}
-    if op=='dashboard': out={'user':user,'events':events,'organizers':[{'email':user['email'],'role':'owner','enabled':True}]}
+    if op=='dashboard': out={'user':user,'events':events,'drive':{'mode':'legacy','email':user['email'],'reconnect_ready':True}}
+    elif op=='drive-test': out={'email':user['email'],'used_bytes':1073741824,'limit_bytes':16106127360}
     elif op=='create':
         e={'id':f'e{len(events)+1}','owner_email':user['email'],'title':p['title'],'kind':p['kind'],'event_date':p['event_date'],'drive_folder_id':f'fake-folder-{len(events)+1}','event_key':str(len(events)+1)*64,'active':True}
         events.append(e);out={'event':e}
@@ -40,13 +41,22 @@ def intercept(route):
     else: raise AssertionError(op)
     route.fulfill(status=200,json=out)
 with sync_playwright() as pw:
-    browser=pw.chromium.launch(args=['--no-sandbox'])
+    browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH') or shutil.which('chromium'),args=['--no-sandbox'])
     ctx=browser.new_context(viewport={'width':1440,'height':900},accept_downloads=True)
     ctx.route('https://accounts.google.com/gsi/client',lambda r:r.fulfill(status=200,body=mock_sdk,content_type='application/javascript'))
     ctx.route('**/config.js',lambda r:r.fulfill(status=200,body="window.EVENT_GALLERY_CONFIG={workerUrl:'https://test.example.workers.dev',googleClientId:'test.apps.googleusercontent.com'};",content_type='application/javascript'))
     ctx.route('https://test.example.workers.dev/**',intercept)
     page=ctx.new_page(); errors=[];page.on('pageerror',lambda err:errors.append(str(err)))
     page.goto(url);page.get_by_role('button',name='Sign in with Google').click();page.get_by_role('heading',name='Your events').wait_for()
+    page.get_by_role('button',name='Settings').click();page.get_by_text('Public registration',exact=True).wait_for();page.get_by_text('Disabled',exact=True).wait_for()
+    assert page.get_by_role('button',name='Organizers').count()==0
+    page.get_by_role('button',name='Test connection').click();page.get_by_text('Connection verified:',exact=False).wait_for()
+    page.locator('[data-appearance=mode]').select_option('dark');page.locator('[data-appearance=palette]').select_option('ocean');
+    assert page.locator('html').get_attribute('data-mode')=='dark'
+    assert page.locator('html').get_attribute('data-palette')=='ocean'
+    page.screenshot(path='/tmp/event-gallery-settings.png');page.reload();page.get_by_role('heading',name='Your events').wait_for()
+    assert page.locator('html').get_attribute('data-mode')=='dark'
+    assert page.locator('html').get_attribute('data-palette')=='ocean'
     page.get_by_role('button',name='+ New event').click();page.locator('[name=title]').fill('Goa Getaway');page.locator('[name=kind]').select_option('Trip');page.locator('[name=date]').fill('2027-01-15')
     page.get_by_role('button',name='Create folder & QR').click();page.locator('#qr-canvas').wait_for()
     assert page.locator('#qr-canvas').evaluate('(c)=>c.width>100 && c.toDataURL().length>100')
