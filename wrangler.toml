@@ -1,0 +1,14 @@
+name = "event-gallery"
+main = "worker/index.mjs"
+compatibility_date = "2026-12-21"
+workers_dev = true
+
+[vars]
+APP_ORIGIN = "https://sid197.github.io"
+# Public Google OAuth Web client ID, also used in config.js.
+GOOGLE_CLIENT_ID = "YOUR_WEB_OAUTH_CLIENT_ID.apps.googleusercontent.com"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "event-gallery"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
