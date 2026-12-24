@@ -1,5 +1,5 @@
 // Event Gallery — Cloudflare Worker. D1 and Drive access exist only on the server.
-const BUILD = "2.0.0-personal";
+const BUILD = "3.0.0-users";
 const MAX_BYTES = 10 * 1024 * 1024;
 const types = ['Trip','Wedding','Birthday','Family function','Other'];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -106,72 +106,45 @@ async function googleIdentity(env,raw,expectedNonce){
     fail(403,'Use a verified Gmail or Google Workspace account.');
   return {id:payload.sub,email};
 }
-async function organizer(req, env) {
-  const a = req.headers.get('authorization') || '';
-
-  if (!a.startsWith('Bearer ')) {
-    fail(401, 'Organizer sign-in required.');
-  }
-
-  let u;
-
-  try {
-    u = await googleIdentity(env, a.slice(7));
-  } catch (e) {
-    if (e instanceof Fault) throw e;
-
-    console.error('Google verification:', e.name, e.message);
-    fail(502, 'Google identity verification failed unexpectedly.');
-  }
-
-  if(u.email!==ownerEmail(env)) fail(403,'Only the Super Admin can sign in.');
-  let role;
-
-  try {
-    await run(
-      env,
-      'UPDATE eg_organizers SET google_sub=? WHERE email=? AND google_sub IS NULL AND enabled=1 AND role=\'owner\'',
-      u.id,
-      u.email
-    );
-
-    role = await one(
-      env,
-      'SELECT role FROM eg_organizers WHERE email=? AND google_sub=? AND enabled=1 AND role=\'owner\'',
-      u.email,
-      u.id
-    );
-  } catch (e) {
-    if (e instanceof Fault) throw e;
-
-    console.error('Organizer database:', e.name, e.message);
-    fail(502, 'Organizer database query failed.');
-  }
-
-  if (!role || role.role !== 'owner') {
-    fail(403, 'Only the Super Admin can sign in.');
-  }
-
-  return { ...u, role: role.role };
+// ADMIN_EMAIL is server configuration, never supplied by the browser.
+const adminEmail = env => {
+  const email=required(env,'ADMIN_EMAIL').trim().toLowerCase();
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email===String(env.OWNER_EMAIL||'').trim().toLowerCase())
+    fail(503,'Set a dedicated ADMIN_EMAIL different from the original personal account.');
+  return email;
+};
+async function registration(env){
+  const row=await one(env,'SELECT registration FROM eg_app_settings WHERE id=1');
+  if(!row)fail(503,'Complete the V3 database migration.');
+  return !!row.registration;
+}
+async function organizer(req,env){
+  const auth=req.headers.get('authorization')||'';
+  if(!auth.startsWith('Bearer '))fail(401,'Sign in with Google.');
+  const u=await googleIdentity(env,auth.slice(7));
+  const admin=u.email===adminEmail(env);
+  // New accounts are inserted only when registration is open, except the configured admin.
+  await run(env,`INSERT INTO eg_organizers(email,google_sub,role,enabled)
+    SELECT ?,?,?,1 WHERE ?=1 OR EXISTS(SELECT 1 FROM eg_app_settings WHERE id=1 AND registration=1)
+    ON CONFLICT(email) DO NOTHING`,u.email,u.id,admin?'owner':'organizer',admin?1:0);
+  await run(env,'UPDATE eg_organizers SET google_sub=? WHERE email=? AND google_sub IS NULL AND enabled=1',u.id,u.email);
+  const row=await one(env,'SELECT google_sub,enabled FROM eg_organizers WHERE email=?',u.email);
+  if(!row)fail(403,'New registration is currently closed.');
+  if(row.google_sub!==u.id||!row.enabled)fail(403,'This account is suspended or cannot be verified.');
+  return {...u,role:admin?'admin':'organizer'};
 }
 async function getEvent(env,id,user){
   if(typeof id!=='string'||!uuid.test(id))fail(400,'Invalid event.');
-  const e=await one(env,'SELECT * FROM eg_events WHERE id=? AND (?=\'owner\' OR owner_id=?)',id,user.role,user.id);
+  const e=await one(env,'SELECT * FROM eg_events WHERE id=? AND owner_id=?',id,user.id);
   if(!e)fail(404,'Event not found.');return e;
 }
 async function guestEvent(env,k){
   if(typeof k!=='string'||!keyRe.test(k))fail(404,'This event link is invalid.');
-  const e=await one(env,'SELECT * FROM eg_events WHERE event_key=? AND active=1',k);
-  if(!e)fail(404,'This event is closed or the link has changed.');return e;
+  const e=await one(env,`SELECT e.* FROM eg_events e JOIN eg_organizers u ON u.google_sub=e.owner_id
+    WHERE e.event_key=? AND e.active=1 AND u.enabled=1 AND u.email<>?`,k,adminEmail(env));
+  if(!e)fail(404,'This event is closed, unavailable or the link has changed.');return e;
 }
 
-// One central storage account. The existing environment token is used
-// only until the owner successfully completes the new encrypted connection.
-const ownerEmail = env => {
-  const email = required(env,'OWNER_EMAIL').trim().toLowerCase();
-  if (!/^[^\s@]+@gmail\.com$/.test(email)) fail(503,'Owner email configuration is invalid.');
-  return email;
-};
 const enc = new TextEncoder(), dec = new TextDecoder();
 const asHex = b => Array.from(b, x=>x.toString(16).padStart(2,'0')).join('');
 const fromHex = h => {
@@ -201,28 +174,31 @@ async function decryptRefresh(env,row){
     fail(503,'Google Drive connection cannot be decrypted. Reconnect Drive.');
   }
 }
-async function driveRecord(env){
-  const row=await one(env,'SELECT owner_sub,email,iv,ciphertext,connected_at FROM eg_drive_connection WHERE id=1');
-  if(row && row.email!==ownerEmail(env))fail(503,'Drive connection belongs to another account. Reconnect the owner account.');
-  return row;
+async function driveRecord(env,sub){
+  return one(env,'SELECT owner_sub,email,iv,ciphertext,connected_at FROM eg_user_drive_connection WHERE owner_sub=?',sub);
 }
-async function driveStatus(env){
-  const row=await driveRecord(env);
-  const configured=!!(env.OWNER_EMAIL && env.APP_URL && env.OAUTH_REDIRECT_URI && /^[0-9a-f]{64}$/i.test(env.DRIVE_TOKEN_KEY||'') && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
-  return {mode:row?'encrypted':env.GOOGLE_REFRESH_TOKEN?'legacy':'disconnected',email:ownerEmail(env),connected_at:row?.connected_at||null,reconnect_ready:configured};
+async function driveStatus(env,u){
+  const row=await driveRecord(env,u.id);
+  const configured=!!(env.APP_URL && env.OAUTH_REDIRECT_URI && /^[0-9a-f]{64}$/i.test(env.DRIVE_TOKEN_KEY||'') && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET);
+  return {mode:row?'encrypted':'disconnected',email:u.email,connected_at:row?.connected_at||null,reconnect_ready:configured};
 }
-let accessCache=null;
-async function googleAccess(env){
+// No shared refresh-token fallback. Cache entries are keyed by subject and token version.
+const accessCache=new Map();
+async function googleAccess(env,sub){
   const clientId=required(env,'GOOGLE_CLIENT_ID');
-  const row=await driveRecord(env);
-  const version=row?row.iv:'legacy';
-  if(accessCache&&accessCache.clientId===clientId&&accessCache.version===version&&accessCache.until>Date.now()+60000)return accessCache.value;
-  const refresh=row?await decryptRefresh(env,row):required(env,'GOOGLE_REFRESH_TOKEN');
+  const row=await one(env,`SELECT d.* FROM eg_user_drive_connection d JOIN eg_organizers u ON u.google_sub=d.owner_sub
+    WHERE d.owner_sub=? AND u.enabled=1 AND u.email<>? AND d.email=u.email`,sub,adminEmail(env));
+  if(!row)fail(503,'The event organizer must connect their Google Drive in Settings.');
+  const cached=accessCache.get(sub);
+  if(cached&&cached.clientId===clientId&&cached.version===row.iv&&cached.until>Date.now()+60000)return cached.value;
+  const refresh=await decryptRefresh(env,row);
   const body=new URLSearchParams({client_id:clientId,client_secret:required(env,'GOOGLE_CLIENT_SECRET'),refresh_token:refresh,grant_type:'refresh_token'});
   const r=await http('https://oauth2.googleapis.com/token',{method:'POST',body});
-  if(!r.ok)fail(503,'Google Drive is not connected. Reconnect Drive in Settings.');
+  if(!r.ok)fail(503,'Google Drive is not connected. Ask the event organizer to reconnect Drive.');
   const j=await r.json();if(!j.access_token)fail(503,'Google Drive authorization failed.');
-  accessCache={clientId,version,value:j.access_token,until:Date.now()+(Number(j.expires_in)||3600)*1000};return accessCache.value;
+  if(accessCache.size>=100)accessCache.delete(accessCache.keys().next().value);
+  accessCache.set(sub,{clientId,version:row.iv,value:j.access_token,until:Date.now()+(Number(j.expires_in)||3600)*1000});
+  return j.access_token;
 }
 function oauthConfig(req,env){
   let app,callback;
@@ -258,7 +234,7 @@ async function finishDriveOAuth(req,env){
   if(!code||code.length>4096)return oauthResult(env,app,'invalid');
   try{
     // Confirm that the verified owner still has permission.
-    const approved=await one(env,"SELECT email FROM eg_organizers WHERE google_sub=? AND email=? AND role='owner' AND enabled=1",pending.owner_sub,ownerEmail(env));
+    const approved=await one(env,"SELECT email FROM eg_organizers WHERE google_sub=? AND email<>? AND enabled=1",pending.owner_sub,adminEmail(env));
     if(!approved)return oauthResult(env,app,'account');
     const r=await http('https://oauth2.googleapis.com/token',{method:'POST',body:new URLSearchParams({client_id:required(env,'GOOGLE_CLIENT_ID'),client_secret:required(env,'GOOGLE_CLIENT_SECRET'),code,redirect_uri:callback.href,grant_type:'authorization_code',code_verifier:pending.verifier})});
     if(!r.ok)return oauthResult(env,app,'exchange');
@@ -266,32 +242,35 @@ async function finishDriveOAuth(req,env){
     if(typeof j.refresh_token!=='string'||!j.refresh_token||typeof j.id_token!=='string')return oauthResult(env,app,'exchange');
     if(j.scope && !j.scope.split(/\s+/).includes(DRIVE_SCOPE))return oauthResult(env,app,'permission');
     const identity=await googleIdentity(env,j.id_token,pending.nonce);
-    if(identity.id!==pending.owner_sub||identity.email!==ownerEmail(env))return oauthResult(env,app,'account');
+    if(identity.id!==pending.owner_sub||identity.email!==approved.email)return oauthResult(env,app,'account');
     const secret=await encryptRefresh(env,j.refresh_token,identity.id);
     // Only commit after verification + encryption, leaving old connection intact on errors.
-    await run(env,'INSERT INTO eg_drive_connection(id,owner_sub,email,iv,ciphertext,connected_at) VALUES(1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET owner_sub=excluded.owner_sub,email=excluded.email,iv=excluded.iv,ciphertext=excluded.ciphertext,connected_at=excluded.connected_at',identity.id,identity.email,secret.iv,secret.ciphertext,new Date().toISOString());
-    accessCache=null;
+    const saved=await run(env,`INSERT INTO eg_user_drive_connection(owner_sub,email,iv,ciphertext,connected_at)
+      SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM eg_organizers WHERE google_sub=? AND email=? AND enabled=1 AND email<>?)
+      ON CONFLICT(owner_sub) DO UPDATE SET email=excluded.email,iv=excluded.iv,ciphertext=excluded.ciphertext,connected_at=excluded.connected_at`,identity.id,identity.email,secret.iv,secret.ciphertext,new Date().toISOString(),identity.id,identity.email,adminEmail(env));
+    if(saved.meta.changes!==1)return oauthResult(env,app,'account');
+    accessCache.delete(identity.id);
     return oauthResult(env,app,'connected');
   }catch(e){
     console.error('Owner Drive reconnect failed:',e?.name||'Error');
     return oauthResult(env,app,'failed');
   }
 }
-async function testDrive(env){
-  const r=await drive(env,'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress),storageQuota(limit,usage)');
+async function testDrive(env,u){
+  const r=await drive(env,u.id,'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress),storageQuota(limit,usage)');
   const j=await r.json();
   const email=(j.user?.emailAddress||'').trim().toLowerCase();
-  if(email!==ownerEmail(env))fail(409,'Drive account does not match the Super Admin. Reconnect the intended Google account.');
+  if(email!==u.email)fail(409,'Drive account does not match your sign-in. Reconnect the intended Google account.');
   const numeric=x=>typeof x==='string'&&/^\d+$/.test(x)?x:null;
   return {ok:true,email,limit_bytes:numeric(j.storageQuota?.limit),used_bytes:numeric(j.storageQuota?.usage)};
 }
-async function drive(env,url,opts={}){
-  const r=await http(url,{...opts,headers:{Authorization:'Bearer '+await googleAccess(env),...opts.headers}});
-  if(!r.ok){if(r.status===401)accessCache=null;if(r.status===404)fail(404,'The photo or folder is no longer available in Google Drive.');if(r.status===429)fail(429,'Google Drive is busy. Please try again.');fail(502,'Google Drive request failed. The organizer should check storage and authorization.');}
+async function drive(env,sub,url,opts={}){
+  const r=await http(url,{...opts,headers:{Authorization:'Bearer '+await googleAccess(env,sub),...opts.headers}});
+  if(!r.ok){if(r.status===401)accessCache.delete(sub);if(r.status===404)fail(404,'The photo or folder is no longer available in Google Drive.');if(r.status===429)fail(429,'Google Drive is busy. Please try again.');fail(502,'Google Drive request failed. The organizer should check storage and authorization.');}
   return r;
 }
-async function createFolder(env,title,id){
-  const r=await drive(env,'https://www.googleapis.com/drive/v3/files?fields=id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Event Gallery – '+title+' ('+id.slice(0,8)+')',mimeType:'application/vnd.google-apps.folder',appProperties:{eventGalleryId:id}})});
+async function createFolder(env,sub,title,id){
+  const r=await drive(env,sub,'https://www.googleapis.com/drive/v3/files?fields=id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Event Gallery – '+title+' ('+id.slice(0,8)+')',mimeType:'application/vnd.google-apps.folder',appProperties:{eventGalleryId:id}})});
   const j=await r.json();if(!j.id)fail(502,'Drive did not return a folder ID.');return j.id;
 }
 function photoType(b){
@@ -318,6 +297,7 @@ function safeName(raw,mime){
 const RESERVE_SQL = `INSERT INTO eg_photos(id,event_id,name,mime,size_bytes)
 SELECT ?,e.id,?,?,? FROM eg_events e
 WHERE e.event_key=? AND e.active=1
+AND EXISTS(SELECT 1 FROM eg_organizers u WHERE u.google_sub=e.owner_id AND u.enabled=1)
 AND (SELECT count(*) FROM eg_photos p WHERE p.event_id=e.id)<500
 AND (SELECT coalesce(sum(p.size_bytes),0) FROM eg_photos p WHERE p.event_id=e.id)+?<=2147483648
 AND (SELECT count(*) FROM eg_photos p WHERE p.event_id=e.id AND p.created_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute'))<30`;
@@ -333,11 +313,11 @@ async function uploadPhoto(req,env){
   }
   let started=false;
   try{
-    const start=await drive(env,'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size,mimeType',{method:'POST',headers:{'Content-Type':'application/json','X-Upload-Content-Type':mime,'X-Upload-Content-Length':String(b.length)},body:JSON.stringify({name,parents:[e.drive_folder_id],mimeType:mime,appProperties:{eventGalleryPhoto:id}})});
+    const start=await drive(env,e.owner_id,'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,size,mimeType',{method:'POST',headers:{'Content-Type':'application/json','X-Upload-Content-Type':mime,'X-Upload-Content-Length':String(b.length)},body:JSON.stringify({name,parents:[e.drive_folder_id],mimeType:mime,appProperties:{eventGalleryPhoto:id}})});
     const loc=start.headers.get('location');
     if(!loc||new URL(loc).origin!=='https://www.googleapis.com')fail(502,'Google Drive returned an invalid upload session.');
     started=true;
-    const finish=await drive(env,loc,{method:'PUT',headers:{'Content-Type':mime,'Content-Range':'bytes 0-'+(b.length-1)+'/'+b.length},body:b});
+    const finish=await drive(env,e.owner_id,loc,{method:'PUT',headers:{'Content-Type':mime,'Content-Range':'bytes 0-'+(b.length-1)+'/'+b.length},body:b});
     const item=await finish.json();if(!item.id)fail(502,'Google Drive did not confirm the upload.');
     const saved=await run(env,'UPDATE eg_photos SET drive_file_id=? WHERE id=? AND drive_file_id IS NULL',item.id,id);
     if(saved.meta.changes!==1)fail(502,'Photo metadata could not be saved. Contact the organizer.');
@@ -356,26 +336,51 @@ async function download(env,p){
   const e=await guestEvent(env,p.key);if(typeof p.id!=='string'||!uuid.test(p.id))fail(404,'Photo unavailable.');
   const photo=await one(env,'SELECT * FROM eg_photos WHERE id=? AND event_id=? AND drive_file_id IS NOT NULL',p.id,e.id);
   if(!photo)fail(404,'Photo unavailable.');
-  const r=await drive(env,'https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(photo.drive_file_id)+'?alt=media');
+  const r=await drive(env,e.owner_id,'https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(photo.drive_file_id)+'?alt=media');
   return new Response(r.body,{headers:{...headers(env),'Content-Type':photo.mime,'Content-Disposition':'attachment; filename*=UTF-8\'\''+encodeURIComponent(photo.name)}});
 }
 function validDate(s){if(s===null||s==='')return null;if(typeof s!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(s))fail(400,'Invalid date.');const d=new Date(s+'T00:00:00Z');if(isNaN(d.getTime())||d.toISOString().slice(0,10)!==s)fail(400,'Invalid date.');return s;}
 async function adminOp(req,env,op,p){
   const u=await organizer(req,env);
-  if (op === 'dashboard') {
-    try {
-      const events = (await all(env, "SELECT * FROM eg_events WHERE (?='owner' OR owner_id=?) ORDER BY created_at DESC LIMIT 200", u.role, u.id)).map(boolEvent);
-      return {user:u, events, drive:await driveStatus(env)};
-    } catch (e) {
-      if (e instanceof Fault) throw e;
-      console.error('Dashboard database query failed:', e?.name || 'Error', e?.message || 'Unknown error');
-      fail(502, 'Dashboard database query failed. Check Worker logs.');
-    }
+  if(op==='dashboard'){
+    if(u.role==='admin')return {user:u,events:[],drive:null};
+    const events=(await all(env,'SELECT * FROM eg_events WHERE owner_id=? ORDER BY created_at DESC LIMIT 200',u.id)).map(boolEvent);
+    return {user:u,events,drive:await driveStatus(env,u)};
   }
+  if(op.startsWith('admin-')){
+    if(u.role!=='admin')fail(403,'Administrator access only.');
+    if(op==='admin-list'){
+      const offset=Number(p.offset||0),search=typeof p.search==='string'?p.search.trim().toLowerCase():'';
+      if(!Number.isSafeInteger(offset)||offset<0||offset>1000000||search.length>254)fail(400,'Invalid search or page.');
+      const metrics=await one(env,`SELECT count(*) AS registered,coalesce(sum(CASE WHEN enabled=0 THEN 1 ELSE 0 END),0) AS suspended,
+        (SELECT count(*) FROM eg_events) AS events,(SELECT count(*) FROM eg_photos WHERE drive_file_id IS NOT NULL) AS photos FROM eg_organizers`);
+      const matched=await one(env,'SELECT count(*) AS total FROM eg_organizers WHERE instr(email,?)>0',search);
+      const users=await all(env,`SELECT u.email,u.enabled,u.created_at,
+        CASE WHEN u.email=? THEN 'admin' ELSE 'organizer' END AS role,
+        EXISTS(SELECT 1 FROM eg_user_drive_connection d WHERE d.owner_sub=u.google_sub) AS connected,
+        (SELECT count(*) FROM eg_events e WHERE e.owner_id=u.google_sub) AS event_count
+        FROM eg_organizers u WHERE instr(u.email,?)>0 ORDER BY u.created_at DESC,u.email LIMIT 50 OFFSET ?`,adminEmail(env),search,offset);
+      return {metrics,users,registration:await registration(env),matched:matched.total,offset};
+    }
+    if(op==='admin-registration'){
+      if(typeof p.enabled!=='boolean')fail(400,'Choose a registration status.');
+      await run(env,'UPDATE eg_app_settings SET registration=? WHERE id=1',p.enabled?1:0);
+      return {ok:true};
+    }
+    if(op==='admin-user'){
+      if(typeof p.email!=='string'||p.email.length>254||typeof p.enabled!=='boolean')fail(400,'Invalid account.');
+      if(p.email===adminEmail(env))fail(403,'Administrator is protected.');
+      const result=await run(env,'UPDATE eg_organizers SET enabled=? WHERE email=? AND email<>?',p.enabled?1:0,p.email,adminEmail(env));
+      if(result.meta.changes!==1)fail(404,'Account not found.');
+      return {ok:true};
+    }
+    fail(404,'Unknown admin action.');
+  }
+  if(u.role==='admin')fail(403,'Use your personal account to manage events and Drive.');
   if(op==='create'){
     const title=typeof p.title==='string'?p.title.trim():'';if(!title||title.length>100||!types.includes(p.kind))fail(400,'Enter a valid event name and type.');
     const date=validDate(p.event_date||null),id=crypto.randomUUID(),k=token();
-    const folder=await createFolder(env,title,id);
+    const folder=await createFolder(env,u.id,title,id);
     await run(env,'INSERT INTO eg_events(id,owner_id,owner_email,title,kind,event_date,drive_folder_id,event_key) VALUES(?,?,?,?,?,?,?,?)',id,u.id,u.email,title,p.kind,date,folder,k);
     return {event:boolEvent(await getEvent(env,id,u))};
   }
@@ -386,8 +391,8 @@ async function adminOp(req,env,op,p){
     return {event:boolEvent(await getEvent(env,e.id,u))};
   }
   if(op==='drive-start')return startDriveOAuth(req,env,u);
-  if(op==='drive-test')return testDrive(env);
-  if(op==='organizer-add'||op==='organizer-toggle')fail(403,'Organizer registration is disabled in Personal Edition.');
+  if(op==='drive-test')return testDrive(env,u);
+  if(op==='organizer-add'||op==='organizer-toggle')fail(403,'Use the administrator user management panel.');
   fail(404,'Unknown operation.');
 }
 export default {
@@ -405,7 +410,7 @@ export default {
       const p=await input(req);
       if(op==='gallery')return json(env,await photoList(env,await guestEvent(env,p.key)));
       if(op==='download')return await download(env,p);
-      if(['dashboard','create','toggle','rotate','organizer-add','organizer-toggle','drive-start','drive-test'].includes(op))return json(env,await adminOp(req,env,op,p));
+      if(['dashboard','create','toggle','rotate','organizer-add','organizer-toggle','drive-start','drive-test','admin-list','admin-registration','admin-user'].includes(op))return json(env,await adminOp(req,env,op,p));
       fail(404,'Unknown operation.');
     }catch(e){
       if(e instanceof Fault)return json(env,{error:e.message},e.status);
