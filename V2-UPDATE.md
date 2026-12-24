@@ -1,102 +1,89 @@
-# Event Gallery v2.0.0 — Personal Edition
+# Event Gallery V3.0 — User management
 
-This is an update for the existing Event Gallery v1 project, not a new installation. It retains the current D1 database, the same Google OAuth client, the original event keys, and existing Google Drive folders. Guests still use QR links without signing in. Only the enabled owner account can create and manage events. Registration is permanently disabled in this edition (not a toggle).
+An incremental update for the existing V2 Personal Edition. Built through vibe coding with ChatGPT and Codex.
 
-## 1. Back up and copy the update
-Keep a copy of the existing frontend and the live Worker code, especially the working signing-key redirect fix. The ZIP contains changed files only. Extract it over the existing Event-Gallery repository, preserving the worker/ and tests/ directories. Do not clone a new repository or replace wrangler.toml. Do not edit or rerun the original owner.sql unless the existing owner row is absent. Do not delete existing D1 data.
+## Account model
 
-## 2. Apply the additive D1 migration
-Cloudflare > Storage & databases > D1 SQLite Database > event-gallery > Console.
+- **User / organizer:** verified Gmail or Google Workspace sign-in. A first login registers the account when public registration is enabled. Connect your own Google Drive in Settings; the Worker creates folders and writes photos using only your own authorized Drive connection.
+- **Super Admin:** separate Google identity configured by the Worker administrator. Only the user-management screen is available. It can view account emails, registration status, connection status, counts, suspend/restore accounts, and open/close public registration. It cannot manage another person's events, see their QR keys, read their photos, or use their Drive token via admin APIs.
+- **Guest:** no sign-in required when visiting an active event QR/link. Any holder of that link can view/upload/download photos. Closing or rotating an event link prevents subsequent access; suspension also blocks guest access to the suspended organizer's events. In-flight requests may finish. Data is retained.
 
-Run the three statements in worker/v2-personal.sql separately, omitting the leading comment if the Cloudflare Console ignores it. The two new tables store encrypted Drive credentials and temporary authorization state; they do not replace existing tables. Check:
+Your current personal Google account and existing V2 folders/events remain yours. The V3 migration copies the existing encrypted Drive record into the per-account table, using the same encryption secret. It does not change event IDs, QR keys, photo records or folders. Older V1 events stored in a different account's central Drive may need a manual review; the app will never silently redirect those files to another account.
+
+## Before deploying
+
+1. Create a **different Gmail account** for administration (do not create events with it). Your current personal email remains a normal user. The same dedicated admin email can be used for Trip Control.
+2. Back up the current Git branch, D1 database (including the connection table), Worker settings, and Drive folders. Keep backup data private. Record the currently deployed Worker version for rollback.
+3. In Google Cloud, select your existing Event-Gallery project and keep the existing OAuth web client ID, client secret, authorized origin and redirect URI. In Google Auth Platform → Audience ensure External is selected if you want outside Google users. While Testing, add the new admin and test users to the test-user list. Production/public access requires the applicable Google consent/publishing/verification and privacy-policy setup. Google Drive `drive.file` refresh tokens issued in External Testing normally expire after seven days. See [Google OAuth token expiration](https://developers.google.com/identity/protocols/oauth2#expiration) and [Drive scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth).
+4. Do not publish real personal galleries or QR links in a public repository. Guests can forward QR links. Enable registration only after testing, reviewing privacy information/consent and storage-abuse controls. Account creation and traffic can consume Worker/D1 quotas; the photos consume the connected organizer's Google storage.
+5. **Keep `DRIVE_TOKEN_KEY` unchanged**. Make sure it and the Google client secret are stored as Cloudflare Secrets. V3 does not read the old `GOOGLE_REFRESH_TOKEN` at all. Remove that legacy plaintext variable after validating the new connection; if it was exposed, revoke the old OAuth grant and reconnect the personal account (revoking the grant may invalidate the current connection too). Never paste token values into GitHub.
+
+## Deploy D1 migration first
+
+Cloudflare Dashboard → Storage & databases → D1 → event-gallery → Console.
+
+Run each SQL statement from **worker/v3-users.sql** individually if the dashboard console cannot execute the whole file. Run in order. V2 tables must already exist. The script is repeatable.
+
+Verify without exposing credentials:
+
 ```sql
-SELECT name FROM sqlite_master WHERE type='table'
-AND name IN ('eg_organizers','eg_events','eg_photos','eg_drive_connection','eg_drive_oauth');
-```
-Expect five rows. The existing owner should be enabled and linked:
-```sql
-SELECT email, role, enabled,
-  CASE WHEN google_sub IS NULL THEN 'Not linked' ELSE 'Linked' END AS google_account
-FROM eg_organizers WHERE email='siddharthmhetar95@gmail.com';
+SELECT name FROM sqlite_master
+WHERE type='table' AND name IN ('eg_user_drive_connection','eg_app_settings');
+SELECT registration FROM eg_app_settings WHERE id=1;
+SELECT count(*) AS migrated_connections FROM eg_user_drive_connection;
 ```
 
-## 3. Configure Google OAuth
-Google Cloud Console > Google Auth Platform > Clients > your existing Event Gallery Web application client.
-Keep the existing authorized JavaScript origin:
-```
-https://sid197.github.io
-```
-Add this exact **Authorized redirect URI** (not a JavaScript origin, no trailing slash):
-```
-https://event-gallery.siddharthmhetar95.workers.dev/oauth/callback
-```
-Save. Keep the existing client ID, secret and Google Drive API enabled. If the app is in Testing, ensure your owner email remains a test user. For external OAuth apps in Testing requesting Drive access, Google refresh tokens generally expire after seven days; consider production publishing if eligible and complete any applicable Google requirements. App registration stays disabled independently of Google's publishing status.
+Expect both tables, registration = 0 (closed initially on a first migration), and one migrated connection if personal V2 had one.
 
-## 4. Cloudflare Worker variables
-Workers & Pages > event-gallery > Settings > Runtime variables and secrets > Production.
-The existing D1 binding name must remain DB.
-Keep these existing values: APP_ORIGIN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN.
-Add the following:
-| Key | Type | Value |
-|---|---|---|
-| OWNER_EMAIL | Variable | siddharthmhetar95@gmail.com |
-| APP_URL | Variable | https://sid197.github.io/Event-Gallery/ |
-| OAUTH_REDIRECT_URI | Variable | https://event-gallery.siddharthmhetar95.workers.dev/oauth/callback |
-| DRIVE_TOKEN_KEY | **Secret** | Random 32 bytes encoded as exactly 64 hexadecimal characters |
+## Configure Worker
 
-Use the following PowerShell to generate a key locally and copy it directly to your clipboard without printing it:
-```powershell
-$bytes = New-Object byte[] 32
-$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-$rng.GetBytes($bytes)
-$rng.Dispose()
-Set-Clipboard -Value (([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant())
-```
-Immediately paste the clipboard into the DRIVE_TOKEN_KEY value, tick Secret and deploy. Keep the key securely in your password manager or other secret store. Do not send it in chat, put it on GitHub, or share screenshots. Do not change it casually; changing it makes the stored token unreadable until you reconnect. Clear your clipboard after use (copying another command replaces its contents).
+Cloudflare → Workers & Pages → event-gallery → Settings → Variables and secrets → Add variable, Production:
 
-The OLD Google refresh token remains temporarily available while upgrading. Do not copy its plaintext value into wrangler.toml or GitHub. Do not make a new client or authorize a different Drive account: the drive.file scope limits access to files associated with the app.
+| Key | Value |
+| --- | --- |
+| ADMIN_EMAIL | Your NEW, separate admin Google email |
+| OWNER_EMAIL | Existing personal email, unchanged |
+| APP_ORIGIN | https://sid197.github.io |
+| APP_URL | https://sid197.github.io/Event-Gallery/ |
+| OAUTH_REDIRECT_URI | https://event-gallery.siddharthmhetar95.workers.dev/oauth/callback |
 
-## 5. Deploy Worker
-Workers & Pages > event-gallery > Edit code. Replace the Worker entrypoint with the complete contents of worker/index.mjs. Deploy. Verify the root URL returns:
+Keep existing GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET (Secret), DRIVE_TOKEN_KEY (Secret), and DB binding. You only need to add ADMIN_EMAIL if all other settings already exist. V3 authorizes admin only from ADMIN_EMAIL and binds verified Google subject; the existing OWNER_EMAIL is not the administrator. Do not rename the current personal email or modify the old event ownership rows.
+
+## Frontend and Worker deployment
+
+Extract the ZIP contents into the existing local Event-Gallery repository, keeping the folder structure. The package intentionally contains only changed files and tests; it does not overwrite config.js, README.md, schema.sql or wrangler.toml.
+
+Cloudflare → event-gallery → Edit code, replace all current Worker code with **worker/index.mjs**, then Deploy. Visit the existing Worker root; expect:
+
 ```json
-{"service":"Event Gallery","status":"online","build":"2.0.0-personal"}
+{"service":"Event Gallery","status":"online","build":"3.0.0-users"}
 ```
-This health check only confirms the deployed build, not working database or Drive access.
-Keep dashboard-managed deployments; the existing wrangler.toml may contain placeholders.
 
-## 6. Publish frontend
-In PowerShell, open the existing repository (not a nested clone):
+Then in PowerShell, from your existing Event-Gallery Git repository:
+
 ```powershell
-cd "C:\Siddharth\monitoring_configs\Event-Gallery"
 git status
-git add app.js config.js styles.css index.html worker/index.mjs worker/v2-personal.sql V2-UPDATE.md tests/backend.mjs tests/browser.py
-git diff --cached --stat
-git commit -m "Event Gallery v2.0 - Personal Edition"
+git add app.js index.html styles.css worker/index.mjs worker/v3-users.sql tests/backend.mjs tests/browser.py V3-UPDATE.md
+git commit -m "Event Gallery v3.0 - User management and per-user Drive"
 git push origin main
 ```
-Wait for GitHub Pages to deploy. Open https://sid197.github.io/Event-Gallery/ and hard-refresh. Sign in using the exact owner email. Settings replaces Organizers. Test dark/light/system and the five color themes.
 
-## 7. Reconnect Drive and test
-Go to Settings > Google Drive > Reconnect Google Drive. Use the same owner Google account, accept the requested Drive file permission, and wait for the app to reopen. The token is exchanged on the Worker and encrypted before being stored in D1; no secret is sent to the frontend. A cancelled or incorrect-account attempt leaves the previous connection intact.
-Click Test connection. Confirm the email and, if reported by Google, storage quota. Then open an existing QR, download one old photo, create a small test event, upload a photo as a guest and download it again.
-After successful tests, delete the legacy GOOGLE_REFRESH_TOKEN variable from Cloudflare and deploy. The encrypted D1 connection takes priority even before you remove the legacy variable. Because the original token was previously visible, consider revoking its Google account grant if you suspect exposure; revoking the grant may also invalidate the new token, so reconnect afterward, using the same client and owner account. Set client secret as a Cloudflare Secret, never a public variable.
+Wait for GitHub Pages deployment and reload with Ctrl+F5. No new Worker, D1 database, Google OAuth client or hosting URL is required.
 
-## Access and limits
-- Super Admin: existing owner only, enforced on the Worker with Google signature, verified account email and stable account ID.
-- All other Google accounts: denied organizer access. No signup or organizer-management endpoints.
-- Guests: anyone with a valid active event link can upload/download the corresponding photos. Closing a gallery blocks guest access; rotating a QR invalidates its old link.
-- Appearance: light/dark/system; Forest, Ocean, Plum, Sunset, Slate; saved locally per device.
-- Original image types and 10 MiB per-photo limit retained. Existing resource quotas still apply.
-- No multi-user storage, automatic face recognition or video in this version.
+## Acceptance checklist
 
-## Local verification
-The Node backend tests use real SQLite and mocked Google requests. They cover owner-only authorization, signed Google credentials, encrypted token storage, OAuth state, PKCE, account and nonce validation, and original QR/photo flows. QR encoder independently decoded successfully. JavaScript syntax checks passed. Browser smoke test is provided but could not finish here because the Chromium executable is missing. Live Google OAuth and production D1/Drive deployment must be verified with the steps above.
+1. Sign in using your existing personal Google account. Confirm it says Organizer, existing events are visible, and Google Drive → Test connection is successful. Check an old QR/link and its files.
+2. Sign out. Sign in with the dedicated admin Google account. It should open User management, without Events/Drive controls or a personal event workspace. Public registration must initially be disabled.
+3. Enable registration in User management. Sign in as a different test Google account (use a separate browser profile). Go to Settings → Connect Google Drive, select that exact Google account, grant access, return to app, and Test connection.
+4. Create one small test event and verify the new folder appears in the test account's Drive, not your personal Drive. Open the guest QR in a signed-out browser and upload/download a harmless test photo. Verify you can only see your own events in each organizer workspace.
+5. As admin, suspend the test organizer. Confirm the organizer cannot load the workspace and its QR cannot be used by guests. Restore access and confirm the same QR works. Disable registration and confirm existing users still sign in but a new Google user cannot register.
+6. Only after successful tests and Google publishing requirements are satisfied, enable public registration for outside users. Guests do not need Google sign-in.
 
-## Rollback
-The migration adds only tables/indexes. Before deleting the old refresh token you can restore the previous Worker version and frontend if necessary, retaining D1 data. After deleting the old refresh token, the old Worker cannot read the new encrypted connection. Prefer fixing V2 or reconnecting instead of restoring a plaintext token. Never drop the existing tables.
+## Test results and limitations
 
-Official documentation:
-- https://developers.google.com/identity/protocols/oauth2/web-server
-- https://developers.google.com/identity/protocols/oauth2#expiration
-- https://developers.google.com/workspace/drive/api/guides/api-specific-auth
-- https://developers.cloudflare.com/workers/configuration/secrets/
+- Node 24: `node tests/backend.mjs` passed. Uses real SQLite and mocked Google OAuth/Drive; tests V2 migration, token isolation, account permissions, guest upload/download, suspension and QR rotation.
+- QR decoder test passed: `python tests/qr.py`.
+- Browser test is included but could not execute in the development environment because Chromium's executable was missing.
+- Live Google OAuth, Cloudflare and GitHub Pages deployment have NOT been tested or changed by this update.
+- Local limits from V2 remain: 10 MB/photo, 500 photos and 2 GiB/event, 30 reservations/minute/event. The app is a personal/early-stage project; review monitoring, bot/rate controls, reporting/deletion workflows and Google policies before broad public launch. Reconnect Drive when authorization is revoked or expires.
+- If rolling back to V2, first close public registration and suspend newly onboarded users, keep all V3 tables/Drive files, and restore the V2 Worker and frontend together. V2 cannot work with other organizers' per-user Drive credentials; do not delete their data.
