@@ -76,3 +76,9 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{ou
 .guest-appearance:hover{background:var(--nav-active)}
 .auth-actions{display:flex}
 @media(max-width:760px){.settings-grid{grid-template-columns:1fr}.settings-card{padding:18px}.appearance-grid{grid-template-columns:1fr}.drive-row{flex-wrap:wrap}.guest-header-inner{flex-wrap:wrap}}
+
+.user-directory{margin-top:18px}
+.user-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:12px;border-bottom:1px solid var(--line);padding:14px 0}
+.user-row strong{overflow-wrap:anywhere}
+.user-directory .filters{margin:12px 0}
+@media(max-width:520px){.user-row{grid-template-columns:minmax(0,1fr) auto}.user-row .btn{grid-column:1/-1;justify-self:start}}
