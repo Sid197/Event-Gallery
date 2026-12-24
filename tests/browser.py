@@ -12,7 +12,7 @@ server=ThreadingHTTPServer(('127.0.0.1',0), Handler)
 threading.Thread(target=server.serve_forever,daemon=True).start()
 url=f'http://127.0.0.1:{server.server_port}/'
 events=[]; photos=[]; stored={}
-user={'id':'u1','email':'owner@gmail.com','role':'owner'}
+user={'id':'u1','email':'owner@gmail.com','role':'organizer'}
 mock_sdk="""window.google={accounts:{id:{initialize:opts=>window.gisCallback=opts.callback,renderButton:target=>{const b=document.createElement('button');b.textContent='Sign in with Google';b.addEventListener('click',()=>window.gisCallback({credential:'test-id-token'}));target.appendChild(b);},disableAutoSelect:()=>{}}}};"""
 def intercept(route):
     req=route.request; op=req.url.split('?op=')[-1]
@@ -23,7 +23,8 @@ def intercept(route):
         photos.append(p); stored[p['id']]=raw
         route.fulfill(status=201,json=p); return
     p=req.post_data_json or {}
-    if op=='dashboard': out={'user':user,'events':events,'drive':{'mode':'legacy','email':user['email'],'reconnect_ready':True}}
+    if op=='dashboard': out={'user':user,'events':events,'drive':{'mode':'encrypted','email':user['email'],'reconnect_ready':True}}
+    elif op=='admin-list': out={'metrics':{'registered':2,'suspended':0,'events':1,'photos':1},'users':[{'email':'organizer@gmail.com','enabled':1,'role':'organizer','connected':1,'event_count':1}],'registration':False,'matched':1,'offset':0}
     elif op=='drive-test': out={'email':user['email'],'used_bytes':1073741824,'limit_bytes':16106127360}
     elif op=='create':
         e={'id':f'e{len(events)+1}','owner_email':user['email'],'title':p['title'],'kind':p['kind'],'event_date':p['event_date'],'drive_folder_id':f'fake-folder-{len(events)+1}','event_key':str(len(events)+1)*64,'active':True}
@@ -48,7 +49,7 @@ with sync_playwright() as pw:
     ctx.route('https://test.example.workers.dev/**',intercept)
     page=ctx.new_page(); errors=[];page.on('pageerror',lambda err:errors.append(str(err)))
     page.goto(url);page.get_by_role('button',name='Sign in with Google').click();page.get_by_role('heading',name='Your events').wait_for()
-    page.get_by_role('button',name='Settings').click();page.get_by_text('Public registration',exact=True).wait_for();page.get_by_text('Disabled',exact=True).wait_for()
+    page.get_by_role('button',name='Settings').click();page.get_by_text('Organizer · Your events and Google Drive are private to your account.',exact=True).wait_for()
     assert page.get_by_role('button',name='Organizers').count()==0
     page.get_by_role('button',name='Test connection').click();page.get_by_text('Connection verified:',exact=False).wait_for()
     page.locator('[data-appearance=mode]').select_option('dark');page.locator('[data-appearance=palette]').select_option('ocean');
@@ -76,6 +77,13 @@ with sync_playwright() as pw:
     guest.screenshot(path='/tmp/event-gallery-mobile.png')
     page.on('dialog',lambda d:d.accept());page.get_by_role('button',name='Close event').click();page.get_by_role('button',name='Reopen',exact=True).wait_for()
     guest.get_by_role('button',name='Refresh',exact=True).click();guest.get_by_role('heading',name='Event unavailable').wait_for()
+    page.get_by_role('button',name='Sign out').click()
+    user.update({'id':'admin','email':'admin@gmail.com','role':'admin'})
+    page.get_by_role('button',name='Sign in with Google').click()
+    page.get_by_role('heading',name='User management').wait_for()
+    page.get_by_text('organizer@gmail.com',exact=True).wait_for()
+    assert page.get_by_role('button',name='+ New event').count()==0
+    assert page.get_by_role('button',name='Enable registration').count()==1
     assert not errors, errors
     browser.close()
 server.shutdown()
